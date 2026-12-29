@@ -13,10 +13,13 @@ import java.util.List;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class MealOrderService {
   public static final int MIN_ORDER_QUANTITY = 5;
+  private static final List<OrderStatus> HOLDING_STATUSES =
+      List.of(OrderStatus.PENDING, OrderStatus.CONFIRMED, OrderStatus.DELIVERED);
 
   private final MealOrderRepository mealOrderRepository;
   private final MenuItemRepository menuItemRepository;
@@ -51,6 +54,10 @@ public class MealOrderService {
   }
 
   public List<MealOrder> listOrders(String statusFilter) {
+    return listOrders(statusFilter, null);
+  }
+
+  public List<MealOrder> listOrders(String statusFilter, String dateFilter) {
     OrderStatus status = null;
     if (statusFilter != null && !statusFilter.isEmpty()) {
       try {
@@ -60,7 +67,15 @@ public class MealOrderService {
       }
     }
 
-    List<MealOrder> orders = mealOrderRepository.findAllByOrderByIdAsc();
+    LocalDate deliveryDate = null;
+    if (dateFilter != null && !dateFilter.isEmpty()) {
+      deliveryDate = parseStrictDate(dateFilter, "date");
+    }
+
+    List<MealOrder> orders = deliveryDate != null
+        ? mealOrderRepository.findByDeliveryDateOrderByIdAsc(deliveryDate)
+        : mealOrderRepository.findAllByOrderByIdAsc();
+
     if (status != null) {
       final OrderStatus targetStatus = status;
       orders = orders.stream().filter(o -> o.getStatus() == targetStatus).toList();
@@ -68,6 +83,22 @@ public class MealOrderService {
     return orders;
   }
 
+  private MealOrder findOrder(Long orderId) {
+    return mealOrderRepository.findById(orderId)
+        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Order not found"));
+  }
+
+  /** Calculates remaining boxes for a menu item on a delivery date without mutating the entity. */
+  private int remainingBoxes(MenuItem menuItem, LocalDate deliveryDate) {
+    int usedBoxes = mealOrderRepository
+        .findByMenuItemIdAndDeliveryDateAndStatusIn(menuItem.getId(), deliveryDate, HOLDING_STATUSES)
+        .stream()
+        .mapToInt(MealOrder::getQuantity)
+        .sum();
+    return Math.max(0, menuItem.getDailyLimit() - usedBoxes);
+  }
+
+  @Transactional
   public MealOrder createOrder(CreateOrderRequest request) {
     if (request == null || request.getCompanyName() == null || request.getCompanyName().isBlank()) {
       throw new ApiException(HttpStatus.BAD_REQUEST, "companyName is required");
@@ -85,6 +116,9 @@ public class MealOrderService {
     if (quantity == null || quantity < MIN_ORDER_QUANTITY) {
       throw new ApiException(HttpStatus.BAD_REQUEST, "quantity must be a whole number >= 5");
     }
+    if (quantity > remainingBoxes(menuItem, deliveryDate)) {
+      throw new ApiException(HttpStatus.CONFLICT, "Not enough remaining boxes for this menu item on that day");
+    }
 
     MealOrder order = new MealOrder();
     order.setMenuItem(menuItem);
@@ -94,6 +128,19 @@ public class MealOrderService {
     order.setUnitPrice(menuItem.getUnitPrice());
     order.setBaseAmount(quantity * menuItem.getUnitPrice());
     order.setStatus(OrderStatus.PENDING);
+    return mealOrderRepository.save(order);
+  }
+
+  @Transactional
+  public MealOrder confirmOrder(Long orderId) {
+    MealOrder order = findOrder(orderId);
+    if (order.getStatus() != OrderStatus.PENDING) {
+      throw new ApiException(HttpStatus.CONFLICT, "Only PENDING orders can be confirmed");
+    }
+    if (order.getDeliveryDate().isBefore(getToday())) {
+      throw new ApiException(HttpStatus.CONFLICT, "Cannot confirm an order whose delivery date has passed");
+    }
+    order.setStatus(OrderStatus.CONFIRMED);
     return mealOrderRepository.save(order);
   }
 }
