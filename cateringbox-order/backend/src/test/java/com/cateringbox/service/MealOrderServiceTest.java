@@ -13,10 +13,13 @@ import com.cateringbox.exception.ApiException;
 import com.cateringbox.model.MealOrder;
 import com.cateringbox.model.MenuItem;
 import com.cateringbox.model.OrderStatus;
+import com.cateringbox.model.QuantityChangeLog;
 import com.cateringbox.repository.MealOrderRepository;
 import com.cateringbox.repository.MenuItemRepository;
+import com.cateringbox.repository.QuantityChangeLogRepository;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -27,13 +30,16 @@ class MealOrderServiceTest {
 
   private MealOrderRepository mealOrderRepository;
   private MenuItemRepository menuItemRepository;
+  private QuantityChangeLogRepository quantityChangeLogRepository;
   private MealOrderService service;
 
   @BeforeEach
   void setUp() {
     mealOrderRepository = mock(MealOrderRepository.class);
     menuItemRepository = mock(MenuItemRepository.class);
-    service = new MealOrderService(mealOrderRepository, menuItemRepository, "2026-12-16");
+    quantityChangeLogRepository = mock(QuantityChangeLogRepository.class);
+    service = new MealOrderService(
+        mealOrderRepository, menuItemRepository, quantityChangeLogRepository, "2026-12-16");
   }
 
   private MenuItem menuItem(Long id, int unitPrice, int dailyLimit) {
@@ -57,6 +63,8 @@ class MealOrderServiceTest {
     o.setStatus(status);
     return o;
   }
+
+  // --- Section 4.1 tests ---
 
   @Test
   void createOrder_rejectsWithConflictWhenExceedingRemainingBoxes_andDoesNotMutateMenuItem() {
@@ -164,5 +172,111 @@ class MealOrderServiceTest {
         assertThrows(ApiException.class, () -> service.confirmOrder(99L)).getStatus());
     assertEquals(HttpStatus.NOT_FOUND,
         assertThrows(ApiException.class, () -> service.confirmOrder(999L)).getStatus());
+  }
+
+  // --- Section 4.2 tests ---
+
+  @Test
+  void calculateAddedFee_computesTieredPricesCorrectly() {
+    assertEquals(450000, MealOrderService.calculateAddedFee(45000, 10));
+    assertEquals(652500, MealOrderService.calculateAddedFee(45000, 15));
+    assertEquals(649000, MealOrderService.calculateAddedFee(55000, 12));
+  }
+
+  @Test
+  void changeQuantity_allowsExactRemainingBoxes_andPersistsLog() {
+    MenuItem item1 = menuItem(1L, 45000, 60);
+    LocalDate date = LocalDate.of(2026, 12, 18);
+    MealOrder o5 = order(5L, item1, date, 40, OrderStatus.PENDING);
+    MealOrder o6 = order(6L, item1, date, 15, OrderStatus.CONFIRMED);
+
+    when(mealOrderRepository.findById(5L)).thenReturn(Optional.of(o5));
+    when(mealOrderRepository.findByMenuItemIdAndDeliveryDateAndStatusIn(
+        1L, date, List.of(OrderStatus.PENDING, OrderStatus.CONFIRMED, OrderStatus.DELIVERED)))
+        .thenReturn(List.of(o5, o6));
+    when(mealOrderRepository.save(any(MealOrder.class))).thenAnswer(inv -> inv.getArgument(0));
+    when(quantityChangeLogRepository.save(any(QuantityChangeLog.class)))
+        .thenAnswer(inv -> inv.getArgument(0));
+    QuantityChangeLog savedLog = new QuantityChangeLog();
+    savedLog.setOrderId(5L);
+    savedLog.setOldQuantity(40);
+    savedLog.setNewQuantity(45);
+    savedLog.setAddedBoxes(5);
+    savedLog.setFee(225000);
+    savedLog.setChangedDate(TODAY);
+    when(quantityChangeLogRepository.findByOrderIdOrderByIdAsc(5L)).thenReturn(List.of(savedLog));
+
+    Map<String, Object> res = service.changeQuantity(5L, 45);
+    assertEquals(225000, res.get("fee"));
+    MealOrder updated = (MealOrder) res.get("order");
+    assertEquals(45, updated.getQuantity());
+    assertEquals(1, updated.getModifyCount());
+    assertEquals(225000, updated.getAddedAmount());
+    assertEquals(60, item1.getDailyLimit());
+    verify(quantityChangeLogRepository).save(any(QuantityChangeLog.class));
+  }
+
+  @Test
+  void changeQuantity_usesOrderUnitPriceSnapshotAndRejectsExceedingRemaining() {
+    MenuItem item = menuItem(5L, 99000, 40); // Current menu price changed; order keeps snapshot 48000
+    LocalDate date = LocalDate.of(2026, 12, 22);
+    MealOrder o17 = order(17L, item, date, 20, OrderStatus.PENDING);
+    o17.setUnitPrice(48000);
+    o17.setBaseAmount(960000);
+
+    when(mealOrderRepository.findById(17L)).thenReturn(Optional.of(o17));
+    when(mealOrderRepository.findByMenuItemIdAndDeliveryDateAndStatusIn(
+        5L, date, List.of(OrderStatus.PENDING, OrderStatus.CONFIRMED, OrderStatus.DELIVERED)))
+        .thenReturn(List.of(o17));
+
+    // Exceeds remaining (remaining is 20, trying to add 25 -> 45)
+    ApiException ex = assertThrows(ApiException.class, () -> service.changeQuantity(17L, 45));
+    assertEquals(HttpStatus.CONFLICT, ex.getStatus());
+    assertEquals(20, o17.getQuantity());
+    verify(mealOrderRepository, never()).save(any());
+
+    // Valid 15-box increase uses unitPrice snapshot 48000: 10*48000 + 5*43200 = 696000
+    when(mealOrderRepository.save(any(MealOrder.class))).thenAnswer(inv -> inv.getArgument(0));
+    when(quantityChangeLogRepository.findByOrderIdOrderByIdAsc(17L)).thenReturn(List.of());
+    Map<String, Object> res = service.changeQuantity(17L, 35);
+    assertEquals(696000, res.get("fee"));
+  }
+
+  @Test
+  void changeQuantity_rejectsInvalidInputsStatusDatesCutoffAndMaxCount() {
+    MenuItem item = menuItem(3L, 55000, 40);
+    MealOrder delivered = order(11L, item, LocalDate.of(2026, 12, 14), 25, OrderStatus.DELIVERED);
+    MealOrder onToday = order(2L, item, TODAY, 20, OrderStatus.PENDING);
+    MealOrder tomorrowCutoff = order(3L, item, TODAY.plusDays(1), 25, OrderStatus.CONFIRMED);
+    MealOrder maxModified = order(9L, item, LocalDate.of(2026, 12, 20), 18, OrderStatus.PENDING);
+    maxModified.setModifyCount(2);
+    MealOrder validFuture = order(10L, item, LocalDate.of(2026, 12, 21), 20, OrderStatus.CONFIRMED);
+
+    when(mealOrderRepository.findById(999L)).thenReturn(Optional.empty());
+    when(mealOrderRepository.findById(11L)).thenReturn(Optional.of(delivered));
+    when(mealOrderRepository.findById(2L)).thenReturn(Optional.of(onToday));
+    when(mealOrderRepository.findById(3L)).thenReturn(Optional.of(tomorrowCutoff));
+    when(mealOrderRepository.findById(9L)).thenReturn(Optional.of(maxModified));
+    when(mealOrderRepository.findById(10L)).thenReturn(Optional.of(validFuture));
+
+    assertEquals(HttpStatus.NOT_FOUND,
+        assertThrows(ApiException.class, () -> service.changeQuantity(999L, 30)).getStatus());
+    assertEquals(HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> service.changeQuantity(11L, 30)).getStatus());
+    assertEquals(HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> service.changeQuantity(2L, 25)).getStatus());
+    // Self-decided cutoff rule for TODAY + 1
+    assertEquals(HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> service.changeQuantity(3L, 30)).getStatus());
+    assertEquals(HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> service.changeQuantity(9L, 20)).getStatus());
+
+    // 400 checks on valid future order
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.changeQuantity(10L, null)).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.changeQuantity(10L, 20)).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.changeQuantity(10L, 51)).getStatus());
   }
 }

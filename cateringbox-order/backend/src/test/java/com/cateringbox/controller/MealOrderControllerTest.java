@@ -68,4 +68,13 @@ class MealOrderControllerTest {
         .andExpect(status().isBadRequest())
         .andExpect(jsonPath("$.error").exists());
   }
+
+  @Test
+  void postQuantity_rejectsFractionalNewQuantityWithBadRequest() throws Exception {
+    mockMvc.perform(post("/api/orders/5/quantity")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("{\"newQuantity\":45.5}"))
+        .andExpect(status().isBadRequest())
+        .andExpect(jsonPath("$.error").exists());
+  }
 }
